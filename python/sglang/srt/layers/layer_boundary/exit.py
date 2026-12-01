@@ -57,6 +57,7 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import (
     flashinfer_ar_fusion_applies,
 )
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+from sglang.srt.zero_mismatch.moe_layout import supports_ordered_expert_group
 from sglang.srt.layers.moe import (
     can_merge_post_experts_all_reduce,
     post_experts_sum_is_one_all_reduce,
@@ -408,7 +409,7 @@ class ExitPolicy:
                 and steps.output.update.applied_at_exit and not steps.output.update.is_plain_add
             ):
                 parallel = get_parallel()
-                if (parallel.tp_size, parallel.attn_dp_size, parallel.moe_ep_size) == (16, 16, 16):
+                if supports_ordered_expert_group(parallel):
                     from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
                     from sglang.srt.zero_mismatch.ordered_moe import reduce_rank_order
 
