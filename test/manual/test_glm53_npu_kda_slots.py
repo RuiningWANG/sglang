@@ -71,3 +71,33 @@ def test_decode_after_prefix(graph, with_bias):
         for a,b in zip((*oracle,reference,expected_state),(*result,actual,actual_state)):
             dtype = torch.int16 if a.dtype == bf16 else torch.int32
             assert torch.equal(a.contiguous().view(dtype), b.contiguous().view(dtype))
+
+
+@pytest.mark.parametrize("slots", [[0], [3, 0], [4, 2, 0, 1], [-1, 0, -1, 3], [-1, -1]])
+def test_conv4_across_exponents(slots):
+    from sglang.srt.layers.attention.linear.kda_backend import _static_kda_conv_step
+    from sglang.srt.layers.attention.linear.kda_slot_conv import slot_conv_step
+
+    torch_npu.npu.set_deterministic_level(3)
+    torch.manual_seed(1202)
+    rows, channels = len(slots), 24576
+    ids = torch.tensor(slots, dtype=torch.int32, device="npu")
+    offsets = torch.arange(2, dtype=torch.int32, device="npu")
+
+    def values(*shape):
+        data = torch.randn(shape, dtype=torch.float32)
+        exponents = torch.randint(-8, 9, shape)
+        return torch.ldexp(data, exponents).bfloat16().to("npu")
+
+    weight = values(channels, 4)
+    reference = values(6, 3, channels).transpose(1, 2)
+    candidate = reference.clone()
+    zero = torch.zeros((rows, channels), dtype=torch.bfloat16, device="npu")
+    for x in (values(rows, channels), zero, -zero, values(rows, channels)):
+        expected = torch.cat([
+            _static_kda_conv_step(x[i:i + 1], weight, None, reference, ids[i:i + 1], offsets)
+            for i in range(rows)
+        ])
+        actual = slot_conv_step(x, weight, None, candidate, ids)
+        assert torch.equal(actual.contiguous().view(torch.int16), expected.contiguous().view(torch.int16))
+        assert torch.equal(candidate.contiguous().view(torch.int16), reference.contiguous().view(torch.int16))
