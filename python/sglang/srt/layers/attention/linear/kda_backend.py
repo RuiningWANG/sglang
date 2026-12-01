@@ -986,24 +986,24 @@ class KDAAttnBackend(MambaAttnBackendBase):
         if bi_decode:
             if mixed_qkv.shape[0] != cache_indices.numel() or ssm_states.dtype != torch.float32:
                 raise RuntimeError("Per-sequence NPU decode requires one live token per slot and fp32 state")
-            # Decode offsets already live on device. The cached arange also
-            # preserves [0, 1] when graph replay pads the request metadata.
             decode_offsets = self.cached_cuda_graph_decode_query_start_loc
-            offsets = (decode_offsets if decode_offsets is not None else query_start_loc)[:2]
             state = conv_states.transpose(-1, -2)
             batch_slots = (
                 conv_weights.shape[-1] == 4 and state.shape[-1] == 3
                 and mixed_qkv.dtype == state.dtype == conv_weights.dtype == torch.bfloat16
                 and isinstance(self.kernel_dispatcher.decode_kernel, TritonKDAKernel)
             )
+            # Each row owns one token, including graph padding. An eager batch
+            # may exceed the largest graph bucket and needs its own offsets.
+            count = cache_indices.numel() + 1 if batch_slots else 2
+            if decode_offsets is not None and decode_offsets.numel() >= count:
+                offsets = decode_offsets[:count]
+            else:
+                offsets = torch.arange(count, dtype=torch.int32, device=cache_indices.device)
             if batch_slots:
                 from sglang.srt.layers.attention.linear.kda_slot_conv import slot_conv_step
 
                 qkv = slot_conv_step(mixed_qkv, conv_weights, layer.bias, state, cache_indices)
-                # Each graph row owns one token, including padding with a negative slot.
-                count = cache_indices.numel() + 1
-                offsets = (decode_offsets[:count] if decode_offsets is not None else
-                           torch.arange(count, dtype=query_start_loc.dtype, device=query_start_loc.device))
             else:
                 qkv = torch.cat([
                     _static_kda_conv_step(
