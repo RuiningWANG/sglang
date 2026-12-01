@@ -978,28 +978,41 @@ class KDAAttnBackend(MambaAttnBackendBase):
         conv_weights = (
             layer.conv_weights.to(mixed_qkv.dtype) if is_npu() else layer.conv_weights
         )
-        per_sequence_decode = (
+        bi_decode = (
             is_npu() and layer.lower_bound is not None
             and zero_mismatch_enabled()
         )
-        if per_sequence_decode:
-            if not getattr(self, "_bi_sequence_decode_logged", False):
-                rank0_log("GLM53 BI KDA decode uses per-sequence convolution and recurrence")
-                self._bi_sequence_decode_logged = True
+        batch_slots = False
+        if bi_decode:
             if mixed_qkv.shape[0] != cache_indices.numel() or ssm_states.dtype != torch.float32:
                 raise RuntimeError("Per-sequence NPU decode requires one live token per slot and fp32 state")
-            # Decode offsets already live on device. The cached arange also
-            # preserves [0, 1] when graph replay pads the request metadata.
             decode_offsets = self.cached_cuda_graph_decode_query_start_loc
-            offsets = (decode_offsets if decode_offsets is not None else query_start_loc)[:2]
-            qkv = torch.cat([
-                _static_kda_conv_step(
-                    mixed_qkv[index:index + 1],
-                    conv_weights, layer.bias, conv_states.transpose(-1, -2),
-                    cache_indices[index:index + 1], offsets,
-                )
-                for index in range(cache_indices.numel())
-            ], dim=0)
+            state = conv_states.transpose(-1, -2)
+            batch_slots = (
+                conv_weights.shape[-1] == 4 and state.shape[-1] == 3
+                and mixed_qkv.dtype == state.dtype == conv_weights.dtype == torch.bfloat16
+                and isinstance(self.kernel_dispatcher.decode_kernel, TritonKDAKernel)
+            )
+            # Each row owns one token, including graph padding. An eager batch
+            # may exceed the largest graph bucket and needs its own offsets.
+            count = cache_indices.numel() + 1 if batch_slots else 2
+            if decode_offsets is not None and decode_offsets.numel() >= count:
+                offsets = decode_offsets[:count]
+            else:
+                offsets = torch.arange(count, dtype=torch.int32, device=cache_indices.device)
+            if batch_slots:
+                from sglang.srt.layers.attention.linear.kda_slot_conv import slot_conv_step
+
+                qkv = slot_conv_step(mixed_qkv, conv_weights, layer.bias, state, cache_indices)
+            else:
+                qkv = torch.cat([
+                    _static_kda_conv_step(
+                        mixed_qkv[index:index + 1],
+                        conv_weights, layer.bias, conv_states.transpose(-1, -2),
+                        cache_indices[index:index + 1], offsets,
+                    )
+                    for index in range(cache_indices.numel())
+                ], dim=0)
         else:
             qkv = causal_conv1d_update(
                 mixed_qkv,
@@ -1011,7 +1024,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
 
         # The packed kernel assumes one token per request.
-        if not per_sequence_decode and self.kernel_dispatcher.supports_packed_decode and (
+        if not bi_decode and self.kernel_dispatcher.supports_packed_decode and (
             getattr(layer, "lower_bound", None) is None
             or self.kernel_dispatcher.supports_packed_decode_safe_gate
         ):
@@ -1047,22 +1060,29 @@ class KDAAttnBackend(MambaAttnBackendBase):
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
         v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
 
-        if per_sequence_decode:
+        if bi_decode:
             gate = a.unsqueeze(0) if a.ndim == 2 else a
             beta = b.unsqueeze(0) if b.ndim == 2 else b
-            core_attn_out = torch.cat([
-                self.kernel_dispatcher.decode(
-                    q=q[:, index:index + 1].contiguous(),
-                    k=k[:, index:index + 1].contiguous(),
-                    v=v[:, index:index + 1].contiguous(),
-                    a=gate[:, index:index + 1].contiguous(),
-                    b=beta[:, index:index + 1].contiguous(),
+            if batch_slots:
+                core_attn_out = self.kernel_dispatcher.decode(
+                    q=q, k=k, v=v, a=gate, b=beta,
                     A_log=layer.A_log, dt_bias=layer.dt_bias, ssm_states=ssm_states,
-                    cache_indices=cache_indices[index:index + 1],
-                    query_start_loc=offsets, lower_bound=layer.lower_bound,
+                    cache_indices=cache_indices, query_start_loc=offsets, lower_bound=layer.lower_bound,
                 )
-                for index in range(cache_indices.numel())
-            ], dim=1)
+            else:
+                core_attn_out = torch.cat([
+                    self.kernel_dispatcher.decode(
+                        q=q[:, index:index + 1].contiguous(),
+                        k=k[:, index:index + 1].contiguous(),
+                        v=v[:, index:index + 1].contiguous(),
+                        a=gate[:, index:index + 1].contiguous(),
+                        b=beta[:, index:index + 1].contiguous(),
+                        A_log=layer.A_log, dt_bias=layer.dt_bias, ssm_states=ssm_states,
+                        cache_indices=cache_indices[index:index + 1],
+                        query_start_loc=offsets, lower_bound=layer.lower_bound,
+                    )
+                    for index in range(cache_indices.numel())
+                ], dim=1)
         else:
             core_attn_out = self.kernel_dispatcher.decode(
                 q=q,
