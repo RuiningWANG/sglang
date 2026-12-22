@@ -417,7 +417,7 @@ class ExitPolicy:
 
                     def ordered_step(local, values, batch):
                         sizes = get_dp_global_num_tokens() if variable else [local.shape[0]] * parallel.tp_size
-                        local.copy_(reduce_rank_order(values, sizes, parallel.tp_group.device_group))
+                        reduce_rank_order(values, sizes, parallel.tp_group.device_group, output=local)
 
                     dp_step = ordered_step
             hidden_states = to_dp_local(

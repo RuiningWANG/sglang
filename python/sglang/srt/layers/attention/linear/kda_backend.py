@@ -518,6 +518,25 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 "(EAGLE tree verify / retrieve_parent_token is unsupported)."
             )
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
+        # The full 45-layer GLM job uses one private FP32 KDA state pool.
+        # Choose its encoding once. Snapshot/restore just copies complete slots.
+        self._glm_tiled_pool = False
+        if (is_npu() and zero_mismatch_enabled()
+                and get_spec().speculative_algorithm is None
+                and isinstance(self.kernel_dispatcher.decode_kernel, TritonKDAKernel)):
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            model = model_runner.model_config
+            text_config = getattr(model, "hf_text_config", None)
+            layers = getattr(text_config, "num_hidden_layers", getattr(model, "num_hidden_layers", None))
+            self._glm_tiled_pool = (
+                is_npu_arch35() and layers == 45
+                and getattr(text_config, "hidden_size", 4096) == 4096
+                and get_exec().deterministic.enable_deterministic_inference
+            )
+            if self._glm_tiled_pool:
+                rank0_log("Aligned full-model KDA selected tiled FP32 history (BV32), direct prefill.")
+
         if prefill_backend.is_flashinfer():
             _validate_flashinfer_kda_prefill(
                 chunk_size=self.mamba_chunk_size,
@@ -790,6 +809,17 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     self.mamba_chunk_size,
                 )
 
+    def _uses_tiled_history(self, layer, states):
+        # Only immutable layer properties belong here. Graph size, active
+        # slots and the particular request must never select the layout.
+        return (
+            self._glm_tiled_pool and layer.lower_bound == -5.0
+            and layer.q_dim == layer.k_dim == layer.v_dim == 8192
+            and layer.head_k_dim == layer.head_v_dim == 128
+            and states.dtype == torch.float32 and states.shape[1:] == (64, 128, 128)
+            and states.stride()[1:] == (16384, 128, 1)
+        )
+
     def forward_decode(
         self,
         layer: RadixLinearAttention,
@@ -995,13 +1025,16 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
             # Each row owns one token, including graph padding. An eager batch
             # may exceed the largest graph bucket and needs its own offsets.
+            tiled = self._uses_tiled_history(layer, ssm_states)
+            if tiled and not batch_slots:
+                raise RuntimeError("Tiled KDA requires the aligned BF16 four-tap decode path")
             count = cache_indices.numel() + 1 if batch_slots else 2
             if decode_offsets is not None and decode_offsets.numel() >= count:
                 offsets = decode_offsets[:count]
             else:
                 offsets = torch.arange(count, dtype=torch.int32, device=cache_indices.device)
             if batch_slots:
-                from sglang.srt.layers.attention.linear.kda_slot_conv import slot_conv_step
+                from sglang.srt.layers.attention.linear.kda_slot_conv import single_step, slot_conv_step
 
                 qkv = slot_conv_step(mixed_qkv, conv_weights, layer.bias, state, cache_indices)
             else:
@@ -1064,11 +1097,18 @@ class KDAAttnBackend(MambaAttnBackendBase):
             gate = a.unsqueeze(0) if a.ndim == 2 else a
             beta = b.unsqueeze(0) if b.ndim == 2 else b
             if batch_slots:
-                core_attn_out = self.kernel_dispatcher.decode(
-                    q=q, k=k, v=v, a=gate, b=beta,
-                    A_log=layer.A_log, dt_bias=layer.dt_bias, ssm_states=ssm_states,
-                    cache_indices=cache_indices, query_start_loc=offsets, lower_bound=layer.lower_bound,
+                core_attn_out = single_step(
+                    q, k, v, gate, beta, layer.A_log, layer.dt_bias,
+                    ssm_states, cache_indices, layer.lower_bound, tiled=tiled,
                 )
+                if core_attn_out is None and tiled and cache_indices.numel():
+                    raise RuntimeError("Unsupported decode input for the tiled KDA pool")
+                if core_attn_out is None:
+                    core_attn_out = self.kernel_dispatcher.decode(
+                        q=q, k=k, v=v, a=gate, b=beta,
+                        A_log=layer.A_log, dt_bias=layer.dt_bias, ssm_states=ssm_states,
+                        cache_indices=cache_indices, query_start_loc=offsets, lower_bound=layer.lower_bound,
+                    )
             else:
                 core_attn_out = torch.cat([
                     self.kernel_dispatcher.decode(
@@ -1359,6 +1399,13 @@ class KDAAttnBackend(MambaAttnBackendBase):
         lengths = tuple(int(n) for n in batch.extend_seq_lens_cpu)
         if states.dtype != torch.float32 or sum(lengths) != q.shape[1] or len(lengths) != slots.numel():
             raise RuntimeError("Aligned KDA prefill requires matching packed metadata and FP32 state")
+        # Fresh requests have zero mathematical history. Prefix restores and
+        # subsequent chunks continue from their existing FP32 recurrent state.
+        fresh = [i for i, (prefix, length) in enumerate(zip(batch.extend_prefix_lens_cpu, lengths, strict=True))
+                 if prefix == 0 and length > 0]
+        if fresh:
+            fresh_slots = slots if len(fresh) == len(lengths) else slots[fresh]
+            states.index_fill_(0, fresh_slots.to(torch.int64), 0)
         checkpoints = {}
         if self.forward_metadata.has_mamba_track_mask:
             mask = batch.mamba_prefill_track_mask_cpu
@@ -1370,14 +1417,29 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 mask, tags, batch.extend_prefix_lens_cpu, lengths, self.mamba_chunk_size
             )
 
+        tiled = self._uses_tiled_history(layer, states)
+        if tiled:
+            from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
+                fused_sigmoid_gating_delta_rule_update,
+            )
+
         def recurrent(begin, end, slot):
-            return self.kernel_dispatcher.decode(
+            args = dict(
                 q=q[:, begin:end].contiguous(), k=k[:, begin:end].contiguous(),
                 v=v[:, begin:end].contiguous(), a=a[:, begin:end].contiguous(),
                 b=b[:, begin:end].contiguous(), A_log=layer.A_log, dt_bias=layer.dt_bias,
-                ssm_states=states, cache_indices=slot,
                 query_start_loc=offsets.new_tensor([0, end - begin]), lower_bound=layer.lower_bound,
             )
+            if tiled:
+                # Same guarded Triton KDA as decode(). Use the original FP32 slot
+                # and its true pitch for this prefix, with no temporary slot copy.
+                return fused_sigmoid_gating_delta_rule_update(
+                    initial_state_source=states, initial_state_indices=slot,
+                    cu_seqlens=args.pop("query_start_loc"),
+                    use_qk_l2norm_in_kernel=True, softplus_beta=1.0, softplus_threshold=20.0,
+                    is_kda=True, tiled_kda_history=True, **args,
+                )
+            return self.kernel_dispatcher.decode(ssm_states=states, cache_indices=slot, **args)
 
         results = []
         begin = 0
@@ -1390,6 +1452,15 @@ class KDAAttnBackend(MambaAttnBackendBase):
             if checkpoint is not None:
                 track = batch.mamba_track_indices[row:row+1]
                 source, destination = slot.long(), track.long()
+                if checkpoint < length and tiled:
+                    # A checkpoint preserves the exact FP32 recurrence state.
+                    # Continue on the same live slot after taking the snapshot.
+                    split = begin + checkpoint
+                    results.append(recurrent(begin, split, slot))
+                    states.index_copy_(0, destination, states.index_select(0, source))
+                    results.append(recurrent(split, end, slot))
+                    begin = end
+                    continue
                 if checkpoint < length:
                     states.index_copy_(0, destination, states.index_select(0, source))
                     recurrent(begin, begin + checkpoint, track)

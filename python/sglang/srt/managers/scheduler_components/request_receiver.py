@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import pickle
+import secrets
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import (
@@ -121,6 +123,13 @@ class SchedulerRequestReceiver:
 
     def _recv_and_broadcast(self, local_reqs: Optional[List[AbortReq]]) -> List:
         recv_reqs = self._pull_raw_reqs()
+        # The first-stage leader draws once, before broadcasting to TP ranks.
+        if (
+            recv_reqs
+            and get_parallel().pp_rank == 0
+            and os.environ.get("GLM53_ZERO_MISMATCH") == "1"
+        ):
+            _draw_filler_seeds(recv_reqs)
 
         if self.input_blocker is not None:
             recv_reqs = self.input_blocker.handle(recv_reqs)
@@ -372,6 +381,20 @@ class SchedulerRequestReceiver:
             )
         ]
         return work_reqs, control_reqs
+
+
+def _draw_filler_seeds(recv_reqs: List) -> None:
+    """Give each generate request a filler seed no client can predict or set."""
+    for req in recv_reqs:
+        if isinstance(req, TokenizedGenerateReqInput):
+            tokenized_reqs = [req]
+        elif isinstance(req, BatchTokenizedGenerateReqInput):
+            tokenized_reqs = req.batch
+        else:
+            continue
+        for tokenized_req in tokenized_reqs:
+            # The seeded samplers hash each seed as uint64; any int64 works.
+            tokenized_req.filler_seed = secrets.randbits(63)
 
 
 def _broadcast_via_exchange(

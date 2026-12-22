@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import operator
+import os
 from functools import cache
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -32,6 +33,34 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _native_seed_tensor(rows, device, pin_memory):
+    """Use the engine RNG unless some non-greedy row explicitly asks for a seed."""
+    if not any(explicit for _, explicit in rows):
+        return None
+    seeds = [value for value, _ in rows]
+    if any(seed is None for seed in seeds):
+        raise ValueError("Missing scheduler filler seed in a mixed sampling batch")
+    return torch.tensor(seeds, dtype=torch.int64, pin_memory=pin_memory).to(
+        device, non_blocking=True
+    )
+
+
+def _native_seed_rows(reqs):
+    # Store host scalars only, never request objects. A seeded and an unseeded
+    # batch can later merge, or the last explicitly seeded row can finish.
+    rows = []
+    for req in reqs:
+        params = req.sampling_params
+        seed = params.sampling_seed
+        rows.append(
+            (
+                seed if seed is not None else getattr(req, "filler_seed", None),
+                seed is not None and params.top_k > 1,
+            )
+        )
+    return rows
 
 
 def _rows_to_device_indices(
@@ -131,6 +160,9 @@ class SamplingBatchInfo:
     # refresh_top_k_flags).
     max_top_k: Optional[int] = None
 
+    # Only present for GLM on-policy serving. (seed or filler, explicit draw)
+    _seed_rows: Optional[List[tuple[Optional[int], bool]]] = None
+
     @classmethod
     def from_schedule_batch(cls, batch: ScheduleBatch, vocab_size: int):
         enable_deterministic = get_exec().deterministic.enable_deterministic_inference
@@ -162,22 +194,31 @@ class SamplingBatchInfo:
             dtype=torch.float,
             pin_memory=_pin,
         ).to(device, non_blocking=True)
-        sampling_seed = (
-            torch.tensor(
-                [
-                    (
-                        r.sampling_params.sampling_seed
-                        if r.sampling_params.sampling_seed is not None
-                        else 42
-                    )
-                    for r in reqs
-                ],
-                dtype=torch.int64,
-                pin_memory=_pin,
-            ).to(device, non_blocking=True)
-            if enable_deterministic
-            else None
-        )
+        seed_rows = None
+        if (
+            enable_deterministic
+            and os.environ.get("GLM53_ZERO_MISMATCH") == "1"
+            and not get_spec().speculative_algorithm
+        ):
+            seed_rows = _native_seed_rows(reqs)
+            sampling_seed = _native_seed_tensor(seed_rows, device, _pin)
+        else:
+            sampling_seed = (
+                torch.tensor(
+                    [
+                        (
+                            r.sampling_params.sampling_seed
+                            if r.sampling_params.sampling_seed is not None
+                            else 42
+                        )
+                        for r in reqs
+                    ],
+                    dtype=torch.int64,
+                    pin_memory=_pin,
+                ).to(device, non_blocking=True)
+                if enable_deterministic
+                else None
+            )
 
         logit_bias = None
         if any(r.sampling_params.logit_bias is not None for r in reqs):
@@ -303,6 +344,7 @@ class SamplingBatchInfo:
             top_ks=top_ks,
             min_ps=min_ps,
             sampling_seed=sampling_seed,
+            _seed_rows=seed_rows,
             need_top_p_sampling=any(r.sampling_params.top_p != 1.0 for r in reqs),
             need_min_p_sampling=any(r.sampling_params.min_p > 0 for r in reqs),
             **_top_k_flags([r.sampling_params.top_k for r in reqs]),
@@ -486,6 +528,11 @@ class SamplingBatchInfo:
             if value is not None:
                 setattr(self, item, value[keep_indices_device])
 
+        if self._seed_rows is not None:
+            self._seed_rows = [self._seed_rows[i] for i in keep_indices]
+            if not any(explicit for _, explicit in self._seed_rows):
+                self.sampling_seed = None
+
         if self.watermark_candidates_host is not None:
             self.watermark_candidates_host = [
                 self.watermark_candidates_host[index] for index in keep_indices
@@ -644,6 +691,15 @@ class SamplingBatchInfo:
             if self.max_top_k is None or other.max_top_k is None
             else max(self.max_top_k, other.max_top_k)
         )
+
+        if self._seed_rows is not None or other._seed_rows is not None:
+            rows = (self._seed_rows or []) + (other._seed_rows or [])
+            if len(rows) != self_len + other_len:
+                raise ValueError("Cannot mix different sampling seed policies")
+            self._seed_rows = rows
+            self.sampling_seed = _native_seed_tensor(
+                rows, self.device, is_pin_memory_available(self.device)
+            )
 
         self.adjusted_merge_batch(other)
 

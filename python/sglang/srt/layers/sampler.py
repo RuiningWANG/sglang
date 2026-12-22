@@ -138,6 +138,11 @@ class Sampler(nn.Module):
         # In RL on-policy mode, we use log_softmax to compute logprobs to match the trainer.
         self.use_log_softmax_logprob = self.rl_on_policy_target is not None
         self.use_ascend_backend = get_exec().kernel.sampling_backend == "ascend"
+        self._glm53_bi_pytorch = (
+            self.enable_deterministic
+            and get_exec().kernel.sampling_backend == "pytorch"
+            and zero_mismatch_enabled()
+        )
         self.sampling_mask_max_tokens = get_exec().features.sampling_mask_max_tokens
 
         self.output_logprob_processor = OutputLogprobProcessor()
@@ -265,6 +270,31 @@ class Sampler(nn.Module):
                         positions,
                     )
                 )
+            elif (
+                self._glm53_bi_pytorch
+                and simple_sampling_case
+                and sampling_info.sampling_seed is None
+                and not self.use_log_softmax_logprob
+                and not SGLANG_RETURN_ORIGINAL_LOGPROB
+                and target_logprobs is None
+                and not return_sampling_mask
+            ):
+                # Retain unmodified temperature-scaled logits for the same FP32
+                # score as the trainer. Do not round-trip via log(softmax).
+                logits.div_(sampling_info.temperatures)
+                probs = torch.softmax(logits, dim=-1)
+                batch_next_token_ids, sampling_mask_capture = self._sample_from_probs(
+                    probs, sampling_info, positions, simple_sampling_case
+                )
+                del probs
+                if return_logprob:
+                    from sglang.srt.hardware_backend.npu.batch_invariant_ops.npu_batch_invariant_ops import (
+                        npu_log_softmax_batch_invariant,
+                    )
+
+                    logprobs = npu_log_softmax_batch_invariant(
+                        logits.float(), dim=-1, _half_to_float=False
+                    )
             elif (
                 self.use_log_softmax_logprob
                 and self.enable_deterministic
@@ -676,6 +706,9 @@ class Sampler(nn.Module):
                 batch_next_token_ids = multinomial_with_seed(
                     probabilities, sampling_info.sampling_seed, positions
                 ).view(-1)
+            elif zero_mismatch_enabled():
+                # Draw like native PyTorch. Score the selected ID separately with BI.
+                batch_next_token_ids = sampling_from_probs_torch(probs)
             else:
                 batch_next_token_ids = torch.multinomial(probs, num_samples=1).view(-1)
         else:
@@ -1013,9 +1046,19 @@ def multinomial_with_seed(
         from the distribution in `inputs[i]` using `seed[i]`.
     """
     n, m = logprobs.shape
-    seed = seed.to(torch.uint64)
-    col_indices = torch.arange(m, device=logprobs.device)
-    hashed = murmur_hash32(seed, positions, col_indices)
+    use_vocab_kernel = False
+    if logprobs.device.type == "npu" and zero_mismatch_enabled() and m == 154880 and 0 < n <= 8:
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        use_vocab_kernel = (seed.shape == positions.shape == (n,) and seed.is_contiguous()
+                            and positions.is_contiguous() and is_npu_arch35())
+    if use_vocab_kernel:
+        from sglang.srt.zero_mismatch.vocab_sampling_hash import vocab_hash
+
+        hashed = vocab_hash(seed, positions, m)
+    else:
+        col_indices = torch.arange(m, device=logprobs.device)
+        hashed = murmur_hash32(seed.to(torch.uint64), positions, col_indices)
 
     # NOTE (sehoon): it is critical to keep gumbel noise calculation in float64 to avoid numerical instability.
     # keeping logprobs in float64 is less critical, but we found it's still safer to keep it in float64.

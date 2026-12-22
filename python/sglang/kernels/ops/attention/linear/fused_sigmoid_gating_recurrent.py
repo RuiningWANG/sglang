@@ -238,6 +238,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     USE_GDC: tl.constexpr = False,
     MATCH_CUTEDSL_DECODE: tl.constexpr = False,
     ROUND_STATE_TO_BF16: tl.constexpr = False,
+    TILED_KDA_HISTORY: tl.constexpr = False,
 ):
     """
     Fused kernel that combines sigmoid gating computation with recurrent delta rule update.
@@ -312,13 +313,18 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         # pitches overflow an int32 index product.
         idx = tl.load(h0_indices + i_n).to(tl.int64)
         if idx >= 0:
-            p_h0 = (
-                h0_source
-                + idx * stride_h0_source
-                + i_hv * K * V
-                + o_v[None, :] * K
-                + o_k[:, None]
-            )
+            if TILED_KDA_HISTORY:
+                # Decode owns four consecutive [K,32] tiles per head.
+                p_h0 = (h0_source + idx * stride_h0_source + i_hv * K * V
+                        + i_v * K * BV + o_k[:, None] * BV + tl.arange(0, BV)[None, :])
+            else:
+                p_h0 = (
+                    h0_source
+                    + idx * stride_h0_source
+                    + i_hv * K * V
+                    + o_v[None, :] * K
+                    + o_k[:, None]
+                )
             b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
     # Preload tree attention data if needed
@@ -570,13 +576,18 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         if USE_INITIAL_STATE:
             idx = tl.load(h0_indices + i_n).to(tl.int64)
             if idx >= 0:
-                p_h0 = (
-                    h0_source
-                    + idx * stride_h0_source
-                    + i_hv * K * V
-                    + o_v[None, :] * K
-                    + o_k[:, None]
-                )
+                if TILED_KDA_HISTORY:
+                    # Decode owns four consecutive [K,32] tiles per head.
+                    p_h0 = (h0_source + idx * stride_h0_source + i_hv * K * V
+                            + i_v * K * BV + o_k[:, None] * BV + tl.arange(0, BV)[None, :])
+                else:
+                    p_h0 = (
+                        h0_source
+                        + idx * stride_h0_source
+                        + i_hv * K * V
+                        + o_v[None, :] * K
+                        + o_k[:, None]
+                    )
                 tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
 
 
@@ -619,6 +630,7 @@ def fused_sigmoid_gating_delta_rule_update(
     # decays and updates through FMA, and a BF16 state pool is rounded after
     # every token.
     match_cutedsl_decode: bool = False,
+    tiled_kda_history: bool = False,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -674,6 +686,14 @@ def fused_sigmoid_gating_delta_rule_update(
     )
     if is_kda and _is_sm90 and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get():
         BV = _select_bv(V, N * HV, v.device)
+    if tiled_kda_history:
+        if not (is_kda and q.device.type == "npu" and HV == H == 64 and K == V == 128
+                and BV == 32 and not target_verify and not cache_ring and lower_bound == -5.0
+                and initial_state_source is not None and initial_state_indices is not None
+                and initial_state_source.dtype == torch.float32
+                and initial_state_source.shape[1:] == (64, 128, 128)
+                and initial_state_source.stride()[1:] == (16384, 128, 1)):
+            raise ValueError("Invalid aligned tiled KDA prefill")
     BK = triton.next_power_of_2(K)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
@@ -694,7 +714,10 @@ def fused_sigmoid_gating_delta_rule_update(
         stride_retrieve_parent_token_seq = 0
         stride_retrieve_parent_token_token = 0
 
-    NP2_T = triton.next_power_of_2(T)
+    # Only the speculative tree creates an arange of NP2_T elements.
+    # For ordinary NPU KDA, T and the packed offsets remain runtime arguments.
+    NP2_T = (1 if q.device.type == "npu" and is_kda and retrieve_parent_token is None
+             else triton.next_power_of_2(T))
 
     split_n_hv_grid = q.device.type == "cuda"
     grid = (NV, N, HV) if split_n_hv_grid else (NK, NV, N * HV)
@@ -810,6 +833,7 @@ def fused_sigmoid_gating_delta_rule_update(
         SPLIT_N_HV_GRID=split_n_hv_grid,
         MATCH_CUTEDSL_DECODE=match_cutedsl_decode,
         ROUND_STATE_TO_BF16=round_state_to_bf16,
+        TILED_KDA_HISTORY=tiled_kda_history,
         num_warps=num_warps,
         num_stages=num_stages,
         **pdl_kwargs,

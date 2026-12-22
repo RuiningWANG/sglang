@@ -1,3 +1,4 @@
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -25,6 +26,11 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
     ):
         super().__init__(size, page_size, dtype, device, kvcache, need_sort)
         self.roundup = page_size - 1
+        # For this GLM recipe each positive extension up to 2048 tokens uses
+        # one kernel loop. Share the compiled specialization for those shapes.
+        self._glm53_extend_bucket = (
+            page_size == 512 and os.environ.get("GLM53_ZERO_MISMATCH") == "1"
+        )
 
     def alloc_extend(
         self,
@@ -64,6 +70,10 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
                 device=self.device,
             )
             max_num_extend_tokens = next_power_of_2(extend_num_tokens)
+            if self._glm53_extend_bucket and 0 < extend_num_tokens < 2048:
+                # Only the loop bound is specialized. Keep the allocation size
+                # and masked page offsets tied to the actual sequence lengths.
+                max_num_extend_tokens = 2048
             bs = prefix_lens.shape[0]
             alloc_extend_kernel[(bs,)](
                 prefix_lens,

@@ -1296,6 +1296,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # IPC senders decode as None.
     mm_routing_labels: Optional[Dict[str, List[str]]] = None
 
+    # Scheduler-owned tail field, filled before TP broadcast, never a user seed.
+    filler_seed: Optional[int] = None
+
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
         self.positional_embed_overrides = wrap_object_fields_as_pickle(
